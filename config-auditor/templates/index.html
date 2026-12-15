@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Network Configuration Auditor</title>
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@600;700&family=Inter:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}"></head>
+<body><div class="layout">
+<aside><h2>Device</h2>
+<form method="post">
+  <div class="seg">
+    <label><input type="radio" name="mode" value="demo" {{ 'checked' if form.mode=='demo' }}><span>Demo</span></label>
+    <label><input type="radio" name="mode" value="live" {{ 'checked' if form.mode=='live' }}><span>Live</span></label>
+  </div>
+  <label for="host">Host</label><input type="text" id="host" name="host" value="{{ form.host }}">
+  <label for="port">NETCONF port</label><input type="text" id="port" name="port" value="{{ form.port }}">
+  <label for="user">Username</label><input type="text" id="user" name="user" value="{{ form.user }}">
+  <label for="password">Password</label><input type="password" id="password" name="password" autocomplete="off">
+  <label class="chk"><input type="checkbox" name="send" {{ 'checked' if form.send }}> Send Webex alert on drift</label>
+  <button class="run" type="submit">Run audit</button>
+</form></aside>
+<main>
+<div class="hero"><h1>Network Configuration Auditor</h1>
+<p>Pulls the running-config over NETCONF, checks it against the YANG-based baseline, and alerts L1 engineers in Webex when something drifts.</p></div>
+{% if error %}<div class="msg err">{{ error }}</div>
+{% elif not last %}<div class="msg">Choose Demo or Live in the sidebar, then select Run audit.</div>
+{% else %}
+<div class="kpis">
+  <div class="kpi {{ 'ok' if not last.issues else 'bad' }}"><b>{{ 'Compliant' if not last.issues else 'Drift found' }}</b><span>Result</span></div>
+  <div class="kpi warn"><b>{{ last.issues|length }}</b><span>Discrepancies</span></div>
+  <div class="kpi info"><b>{{ checked }}</b><span>Items checked</span></div>
+  <div class="kpi info"><b>{{ last.time }}</b><span>Last run ({{ form.mode|capitalize }})</span></div>
+</div>
+<div class="tabs" role="tablist">
+  <button class="tab" role="tab" aria-selected="true" data-p="p1">Discrepancies</button>
+  <button class="tab" role="tab" aria-selected="false" data-p="p2">Expected vs actual</button>
+  <button class="tab" role="tab" aria-selected="false" data-p="p3">Webex alert</button>
+  <button class="tab" role="tab" aria-selected="false" data-p="p4">Architecture</button>
+</div>
+<section class="panel active" id="p1">
+  {% if last.issues %}<table><tr><th>Path</th><th>Expected</th><th>Actual</th><th>Severity</th></tr>
+  {% for i in last.issues %}<tr><td>{{ i.path }}</td><td>{{ i.expected }}</td><td>{{ i.actual }}</td>
+  <td><span class="sev sev-{{ i.severity }}">{{ i.severity }}</span></td></tr>{% endfor %}</table>
+  {% else %}<div class="msg">The running-config matches the baseline.</div>{% endif %}
+  <p class="muted">{{ last.status }}</p>
+</section>
+<section class="panel" id="p2"><div class="cols">
+  <div><h3>Baseline (YANG model)</h3><pre>{{ baseline|tojson(indent=2) }}</pre></div>
+  <div><h3>Actual running-config</h3><pre>{{ last.actual|tojson(indent=2) }}</pre></div></div></section>
+<section class="panel" id="p3">{% if last.alert %}<pre>{{ last.alert }}</pre>{% else %}<div class="msg">No alert was generated because there is no drift.</div>{% endif %}</section>
+<section class="panel" id="p4">
+<svg viewBox="0 0 760 250" width="100%" role="img" aria-label="Architecture diagram">
+ <defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8z" fill="#9fb6c1"/></marker></defs>
+ <g fill="#142632" stroke="#2dd4bf" stroke-width="1.5">
+  <rect x="10" y="20" width="120" height="50" rx="4"/><rect x="190" y="20" width="120" height="50" rx="4"/><rect x="370" y="20" width="120" height="50" rx="4"/><rect x="560" y="20" width="180" height="50" rx="4"/>
+  <rect x="10" y="150" width="120" height="50" rx="4"/><rect x="190" y="150" width="150" height="50" rx="4"/><rect x="400" y="150" width="140" height="50" rx="4"/><rect x="590" y="150" width="150" height="50" rx="4"/></g>
+ <g text-anchor="middle"><text x="70" y="50">Developer</text><text x="250" y="50">GitHub</text><text x="430" y="50">Jenkins + pytest</text><text x="650" y="50">Webex Teams API</text>
+  <text x="70" y="180">Flask UI</text><text x="265" y="172">auditor.py</text><text x="265" y="190" style="fill:#9fb6c1">ncclient + compare</text>
+  <text x="470" y="172">Network device</text><text x="470" y="190" style="fill:#9fb6c1">NETCONF :830</text><text x="665" y="172">YANG baseline</text><text x="665" y="190" style="fill:#9fb6c1">baseline.json</text></g>
+ <g stroke="#9fb6c1" stroke-width="1.5" marker-end="url(#a)">
+  <line x1="130" y1="45" x2="188" y2="45"/><line x1="310" y1="45" x2="368" y2="45"/><line x1="490" y1="45" x2="558" y2="45"/>
+  <line x1="130" y1="175" x2="188" y2="175"/><line x1="340" y1="175" x2="398" y2="175"/><line x1="590" y1="175" x2="342" y2="190"/>
+  <line x1="265" y1="150" x2="620" y2="72"/></g>
+</svg><p class="muted">Top row: each commit triggers a Jenkins test run and a Webex build message. Bottom row: the UI calls the auditor, which pulls config from the device, compares it with the baseline, and sends drift alerts to Webex.</p>
+</section>
+<script>
+document.querySelectorAll('.tab').forEach(t=>t.addEventListener('click',()=>{
+ document.querySelectorAll('.tab').forEach(x=>x.setAttribute('aria-selected',x===t));
+ document.querySelectorAll('.panel').forEach(p=>p.classList.toggle('active',p.id===t.dataset.p));}));
+</script>
+{% endif %}
+</main></div></body></html>
