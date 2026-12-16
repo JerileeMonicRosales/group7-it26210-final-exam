@@ -1,5 +1,26 @@
-{"hostname": "CSR1000v",
- "interfaces": {
-  "GigabitEthernet1": {"enabled": true, "ip": "10.10.20.48", "netmask": "255.255.255.0"},
-  "Loopback100": {"enabled": true, "ip": "192.168.100.1", "netmask": "255.255.255.0"},
-  "Loopback200": {"enabled": true, "ip": "192.168.200.1", "netmask": "255.255.255.0"}}}
+{
+  "g7-network-baseline:baseline": {
+    "system": {
+      "hostname": "CSR1kv-L1",
+      "domain-name": "example.netacad.com"
+    },
+    "services": {
+      "http-server": false,
+      "https-server": true
+    },
+    "interface": [
+      {
+        "name": "GigabitEthernet1",
+        "description": "Customer link - updated via INC-0001",
+        "enabled": true
+      },
+      {
+        "name": "Loopback100",
+        "description": "Created via INC-0001",
+        "enabled": true,
+        "ipv4-address": "10.100.1.1",
+        "netmask": "255.255.255.0"
+      }
+    ]
+  }
+}
