@@ -1,19 +1,44 @@
-// Works on Windows (bat) and Linux/Mac (sh). Needs Python on the PATH of the user running Jenkins.
-def run(cmd) { if (isUnix()) { sh cmd } else { bat cmd } }
-
 pipeline {
-  agent any
-  triggers { pollSCM('H/2 * * * *') }   // Jenkins checks GitHub every ~2 min and builds on new commits
-  stages {
-    stage('Install') { steps { script { run('python -m pip install -r requirements.txt') } } }
-    stage('Unit tests') { steps { script { run('python -m pytest -v') } } }
-  }
-  post {
-    always {
-      withCredentials([string(credentialsId: 'webex-token', variable: 'WEBEX_TOKEN'),
-                       string(credentialsId: 'webex-room', variable: 'WEBEX_ROOM_ID')]) {
-        script { run("python notify_webex.py \"Build #${env.BUILD_NUMBER} ${currentBuild.currentResult} on ${env.JOB_NAME}\"") }
-      }
+    agent any
+    options { timeout(time: 10, unit: 'MINUTES') }
+    // The lab VM has no public address, so GitHub cannot call Jenkins.
+    // Jenkins checks GitHub every minute instead.
+    triggers { pollSCM('* * * * *') }
+
+    stages {
+        stage('Install') {
+            steps {
+                sh '''
+                    python3 -m venv .venv
+                    .venv/bin/pip install --quiet -r requirements-ci.txt
+                '''
+            }
+        }
+        stage('Validate YANG') {
+            steps { sh '.venv/bin/pyang yang/g7-network-baseline.yang' }
+        }
+        stage('Unit tests') {
+            steps { sh '.venv/bin/python -m xmlrunner discover -v -o test-results' }
+        }
+        stage('Smoke audit') {
+            // The drifted simulator must make the auditor exit with 1 (discrepancies found).
+            steps {
+                sh '''
+                    .venv/bin/python router_simulator.py & SIM=$!
+                    trap "kill $SIM" EXIT
+                    sleep 3
+                    CODE=0
+                    NC_HOST=127.0.0.1 NC_PORT=8300 .venv/bin/python auditor.py --no-alert || CODE=$?
+                    test "$CODE" -eq 1
+                '''
+            }
+        }
     }
-  }
+    post {
+        always {
+            junit allowEmptyResults: true, testResults: 'test-results/*.xml'
+            archiveArtifacts allowEmptyArchive: true, artifacts: 'reports/*.json'
+        }
+    }
 }
+
