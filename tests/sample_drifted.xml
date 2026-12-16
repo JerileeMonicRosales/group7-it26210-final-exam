@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rpc-reply xmlns="urn:ietf:params:xml:ns:netconf:base:1.0"
+           message-id="102">
+    <data>
+        <native xmlns="http://cisco.com/ns/yang/Cisco-IOS-XE-native">
+            <hostname>R1-UNAUTHORIZED</hostname>
+        </native>
+
+        <interfaces xmlns="urn:ietf:params:xml:ns:yang:ietf-interfaces">
+            <interface>
+                <name>Lo1</name>
+                <enabled>false</enabled>
+                <ipv4 xmlns="urn:ietf:params:xml:ns:yang:ietf-ip">
+                    <address>
+                        <ip>9.9.9.9</ip>
+                        <netmask>255.255.0.0</netmask>
+                    </address>
+                </ipv4>
+            </interface>
+        </interfaces>
+    </data>
+</rpc-reply>
