@@ -1,236 +1,130 @@
-"""Core logic: pull running-config (NETCONF), compare to YANG-based baseline, alert via Webex."""
+#!/usr/bin/env python3
+"""Runs one audit from start to finish. Used by the web page and by Jenkins.
 
+Command line:  python3 auditor.py            audit once and alert on Webex
+               python3 auditor.py --no-alert  audit once, print only
+Exit code: 0 = compliant, 1 = discrepancies found, 2 = the audit could not run.
+"""
+import argparse
+import datetime
 import json
-import xml.etree.ElementTree as ET
+import sys
+from pathlib import Path
 
-from webex_notifier import build_alert, send_webex_alert
+from dotenv import load_dotenv
 
+import compliance
+import config_parser
+import netconf_client
+import webex_notifier
 
-NETCONF_FILTER = """<filter type="subtree">
-  <native xmlns="http://cisco.com/ns/yang/Cisco-IOS-XE-native"><hostname/></native>
-  <interfaces xmlns="urn:ietf:params:xml:ns:yang:ietf-interfaces"/>
-</filter>"""
+load_dotenv()
+SIMULATOR_CAPABILITY = "urn:g7:simulator"
 
-SEVERITY = {
-    "hostname": "Low",
-    "enabled": "Medium",
-    "ip": "High",
-    "netmask": "High",
-    "missing": "Critical"
-}
+REPORT_DIR = Path(__file__).resolve().parent / "reports"
 
 
-def get_running_config(host, port, user, password):
-    """Pull running-config over NETCONF (ncclient) and return raw XML."""
+def run_audit(alert=True):
+    """Pull, compare, alert, save. Returns the finished report."""
+    rules = compliance.load_model()
+    baseline = compliance.load_baseline(rules)
+    with netconf_client.connect() as session:
+        xml_text = netconf_client.get_running_config(session, subtree_filter=None)
+        simulator = SIMULATOR_CAPABILITY in netconf_client.capabilities(session)
+    running = config_parser.parse_running_config(xml_text)
 
-    from ncclient import manager
-
-    with manager.connect(
-        host=host,
-        port=int(port),
-        username=user,
-        password=password,
-        hostkey_verify=False,
-        device_params={"name": "iosxe"},
-        timeout=30
-    ) as m:
-        return m.get_config(
-            source="running",
-            filter=NETCONF_FILTER
-        ).xml
-
-
-def _ln(tag):
-    return tag.split("}")[-1]
-
-
-def parse_config(xml_str):
-    """Flatten the NETCONF XML reply into structured configuration data."""
-
-    root = ET.fromstring(xml_str)
-
-    cfg = {
-        "hostname": None,
-        "interfaces": {}
-    }
-
-    for el in root.iter():
-
-        if _ln(el.tag) == "hostname":
-            cfg["hostname"] = (el.text or "").strip()
-
-        if _ln(el.tag) == "interface" and any(
-            _ln(c.tag) == "name" for c in el
-        ):
-            item = {}
-
-            for n in el.iter():
-                t, v = _ln(n.tag), (n.text or "").strip()
-
-                if t == "name":
-                    name = v
-                elif t == "enabled":
-                    item["enabled"] = v.lower() == "true"
-                elif t == "ip":
-                    item["ip"] = v
-                elif t == "netmask":
-                    item["netmask"] = v
-
-            cfg["interfaces"][name] = item
-
-    return cfg
+    settings = netconf_client.connection_settings()
+    report = compliance.audit(rules, baseline, running)
+    report.update({
+        "id": _next_id(),
+        "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "device": running["system"].get("hostname", "unknown"),
+        "address": f"{settings['host']}:{settings['port']}",
+        "simulator": simulator,
+        "running": running,
+        "xml": config_parser.redact(xml_text),
+    })
+    report["alert"] = (_alert(report) if alert
+                       else {"status": "off", "detail": "Alerts were turned off for this audit."})
+    _save(report)
+    return report
 
 
-def load_baseline(path="baseline.json"):
-    """Load the approved network configuration baseline."""
-
-    with open(path) as f:
-        return json.load(f)
-
-
-def compare(baseline, actual):
-    """Return discrepancies between the baseline and actual configuration."""
-
-    issues = []
-
-    def add(path, exp, act, key):
-        issues.append({
-            "path": path,
-            "expected": exp,
-            "actual": act,
-            "severity": SEVERITY[key]
-        })
-
-    if baseline.get("hostname") != actual.get("hostname"):
-        add(
-            "native/hostname",
-            baseline.get("hostname"),
-            actual.get("hostname"),
-            "hostname"
-        )
-
-    for name, exp in baseline.get("interfaces", {}).items():
-
-        act = actual.get("interfaces", {}).get(name)
-
-        if act is None:
-            add(
-                f"interfaces/{name}",
-                "present",
-                "MISSING",
-                "missing"
-            )
-            continue
-
-        for k, v in exp.items():
-
-            if act.get(k) != v:
-                add(
-                    f"interfaces/{name}/{k}",
-                    v,
-                    act.get(k),
-                    k
-                )
-
-    return issues
+def restore(path):
+    """Push the approved value of one setting back to the router."""
+    rules = compliance.load_model()
+    baseline = compliance.load_baseline(rules)
+    with netconf_client.connect() as session:
+        running = config_parser.parse_running_config(
+            netconf_client.get_running_config(session, subtree_filter=None))
+        finding = next((f for f in compliance.audit(rules, baseline, running)["findings"]
+                        if f["path"] == path), None)
+        if finding is None:
+            raise ValueError("This discrepancy no longer exists. Run a new audit.")
+        if not finding["fixable"]:
+            raise ValueError("This one needs an L2 engineer.")
+        payload = config_parser.build_fix(path, baseline)
+        return session.edit_config(target="running", config=payload).ok
 
 
-def run_audit(
-    host=None,
-    port=830,
-    user=None,
-    password=None,
-    baseline_path="baseline.json",
-    demo=False,
-    notify=True,
-    token=None,
-    room_id=None
-):
-    """Execute a network configuration audit and return its results."""
+def _alert(report):
+    """Send the discrepancies to Webex. Says what happened, for the dashboard."""
+    if report["compliant"]:
+        return {"status": "not_needed", "detail": "No discrepancies, so no alert was sent."}
 
-    # Step 1: Load the approved configuration baseline
-    baseline = load_baseline(baseline_path)
+    def show(value):
+        if value is None:
+            return "not configured"
+        return str(value).lower() if isinstance(value, bool) else value
 
-    # Step 2: Retrieve the actual network configuration
-    if demo:
-        actual = DEMO_ACTUAL
-        device = "CSR1000v-LAB (Demo)"
-    else:
-        if not host or not user or not password:
-            raise ValueError(
-                "Host, username, and password are required for a live audit."
-            )
+    issues = [{"path": f["path"], "severity": f["severity"].capitalize(),
+               "expected": show(f["expected"]), "actual": show(f["found"])}
+              for f in report["findings"]]
+    label = " (SIMULATOR TEST, not a real router)" if report["simulator"] else ""
+    message = webex_notifier.build_alert(issues, f"{report['device']}{label}, audit #{report['id']}")
+    sent, detail = webex_notifier.send_webex_alert(message)
+    if sent:
+        return {"status": "sent", "message": message,
+                "detail": "Alert posted to the L1 support space."}
+    status = "not_configured" if "missing" in detail else "failed"
+    return {"status": status, "message": message, "detail": detail}
 
-        raw_xml = get_running_config(
-            host,
-            port,
-            user,
-            password
-        )
 
-        actual = parse_config(raw_xml)
-        device = host
+def _next_id():
+    ids = [int(p.stem.split("-")[1]) for p in REPORT_DIR.glob("audit-*.json")]
+    return max(ids, default=0) + 1
 
-    # Step 3: Compare actual configuration against the baseline
-    issues = compare(baseline, actual)
 
-    # Step 4: Prepare the audit results
-    result = {
-        "device": device,
-        "mode": "demo" if demo else "live",
-        "compliant": len(issues) == 0,
-        "total_discrepancies": len(issues),
-        "baseline": baseline,
-        "actual": actual,
-        "issues": issues,
-        "alert_message": None,
-        "notification": {
-            "attempted": False,
-            "success": None,
-            "detail": "No discrepancies detected"
-        }
-    }
+def _save(report):
+    REPORT_DIR.mkdir(exist_ok=True)
+    path = REPORT_DIR / f"audit-{report['id']:04d}.json"
+    path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-    # Step 5: Generate and send an alert if drift is detected
-    if issues:
-        message = build_alert(issues, device)
-        result["alert_message"] = message
 
-        if notify:
-            success, detail = send_webex_alert(
-                message,
-                token=token,
-                room_id=room_id
-            )
+def history(limit=20):
+    """Newest audits first."""
+    files = sorted(REPORT_DIR.glob("audit-*.json"), reverse=True)[:limit]
+    return [json.loads(p.read_text(encoding="utf-8")) for p in files]
 
-            result["notification"] = {
-                "attempted": True,
-                "success": success,
-                "detail": detail
-            }
-        else:
-            result["notification"]["detail"] = (
-                "Webex notification disabled"
-            )
 
-    # Step 6: Return the complete audit results
-    return result
+def main():
+    parser = argparse.ArgumentParser(description="Automated Network Configuration Auditor")
+    parser.add_argument("--no-alert", action="store_true", help="do not post to Webex")
+    args = parser.parse_args()
+    try:
+        report = run_audit(alert=not args.no_alert)
+    except Exception as err:  # any failure must give Jenkins a clear exit code
+        print(f"AUDIT COULD NOT RUN: {type(err).__name__}: {err}")
+        return 2
+    label = " (SIMULATOR)" if report["simulator"] else ""
+    print(f"Audit #{report['id']} of {report['device']} at {report['address']}{label}")
+    print(f"{report['passed']} of {report['checks']} checks passed")
+    for f in report["findings"]:
+        print(f"  [{f['severity'].upper():6}] {f['path']}: {f['reason']} "
+              f"(expected {f['expected']!r}, found {f['found']!r})")
+    print(f"Webex: {report['alert']['detail']}")
+    return 0 if report["compliant"] else 1
 
-# Demo data so the UI works without a device
-# Clearly labelled "Demo" in the UI
 
-DEMO_ACTUAL = {
-    "hostname": "CSR1000v-LAB",
-    "interfaces": {
-        "GigabitEthernet1": {
-            "enabled": True,
-            "ip": "10.10.20.48",
-            "netmask": "255.255.255.0"
-        },
-        "Loopback100": {
-            "enabled": False,
-            "ip": "192.168.100.1",
-            "netmask": "255.255.255.0"
-        }
-    }
-}
+if __name__ == "__main__":
+    sys.exit(main())

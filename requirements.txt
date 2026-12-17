@@ -1,8 +1,8 @@
-ncclient
-requests
-streamlit
-pandas
-python-dotenv
-pytest
-flask
-rich
+flask>=3.0,<4
+lxml>=4.9
+ncclient>=0.6.13,<0.8
+paramiko>=2.12
+pyang>=2.5
+pytest>=7
+python-dotenv>=1.0
+requests>=2.28
