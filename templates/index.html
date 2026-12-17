@@ -32,8 +32,13 @@
   <section role="tabpanel" id="p-alert" aria-labelledby="t-alert" hidden></section>
   <section role="tabpanel" id="p-hist" aria-labelledby="t-hist" hidden></section>
   </main>
-  <dialog id="confirm"><h2>Restore the approved value?</h2><p id="confirm-text"></p>
-  <div><button id="no">Cancel</button><button class="main" id="yes">Restore on router</button></div></dialog>
+  <div class="overlay" id="confirm" hidden>
+  <div class="box" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+    <h2 id="confirm-title">Restore the approved value?</h2>
+    <p id="confirm-text"></p>
+    <div class="actions"><button id="no">Cancel</button><button class="main" id="yes">Restore on router</button></div>
+  </div>
+</div>
   <script src="{{ url_for('static', filename='script.js') }}"></script>
 </body>
 </html>

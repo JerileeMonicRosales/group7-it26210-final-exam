@@ -7,6 +7,11 @@ function el(tag, props = {}, ...kids) {
   node.append(...kids.filter(k => k !== null));
   return node;
 }
+// Older Firefox versions, like the one in the DEVASC VM, have no replaceChildren().
+function fill(node, ...kids) {
+  node.textContent = "";
+  node.append(...kids);
+}
 const show = v => v === null || v === undefined ? "not configured" : String(v);
 const sev = level => el("span", {className: "sev " + level, textContent: level[0].toUpperCase() + level.slice(1)});
 const plural = n => n + (n === 1 ? " discrepancy" : " discrepancies");
@@ -35,9 +40,9 @@ function draw(report) {
   $("title").textContent = report.compliant ? report.device + " follows the standard"
                                             : plural(bad.length) + " on " + report.device;
   $("sub").textContent = `Audit #${report.id}, ${report.time}. ${report.passed} of ${report.checks} checks passed.`;
-  $("ticks").replaceChildren(...bad.map(f => el("i", {className: f.severity})),
+  fill($("ticks"), ...bad.map(f => el("i", {className: f.severity})),
     ...Array.from({length: report.passed}, () => el("i")));
-  $("p-find").replaceChildren(bad.length ? table(
+  fill($("p-find"), bad.length ? table(
     ["Severity", "Setting", "Approved", "On the router", "Action"],
     bad.map(f => el("tr", {}, el("td", {}, sev(f.severity)),
       el("td", {}, el("span", {className: "mono", textContent: f.path}),
@@ -51,7 +56,7 @@ function draw(report) {
   const r = report.running;
   const rows = [...Object.entries(r.system), ...Object.entries(r.services)]
     .concat(r.interface.flatMap(i => Object.entries(i).filter(([k]) => k !== "name").map(([k, v]) => [i.name + " " + k, v])));
-  $("p-conf").replaceChildren(el("div", {className: "two"},
+  fill($("p-conf"), el("div", {className: "two"},
     el("div", {}, el("h2", {textContent: "Running-config from NETCONF"}), el("pre", {textContent: report.xml, tabIndex: 0})),
     el("div", {}, el("h2", {textContent: "Settings the auditor checked"}),
       el("pre", {textContent: rows.map(([k, v]) => k + ": " + v).join("\n"), tabIndex: 0}))));
@@ -59,12 +64,12 @@ function draw(report) {
   const a = report.alert;
   const word = {sent: ["ok", "Sent"], not_needed: ["ok", "Not needed"], off: ["low", "Off"],
                 not_configured: ["medium", "Not set up"], failed: ["high", "Failed"]}[a.status];
-  $("p-alert").replaceChildren(el("p", {}, el("span", {className: "sev " + word[0], textContent: word[1]}), " " + a.detail),
+  fill($("p-alert"), el("p", {}, el("span", {className: "sev " + word[0], textContent: word[1]}), " " + a.detail),
     a.message ? el("pre", {className: "wrap", textContent: a.message, tabIndex: 0}) : "");
 }
 
 function drawHistory() {
-  $("p-hist").replaceChildren(history.length ? table(["Audit", "Time", "Device", "Result", "Webex", ""],
+  fill($("p-hist"), history.length ? table(["Audit", "Time", "Device", "Result", "Webex", ""],
     history.map(h => el("tr", {}, el("td", {textContent: "#" + h.id}), el("td", {textContent: h.time}),
       el("td", {textContent: h.device + (h.simulator ? " (simulator)" : "")}),
       el("td", {}, el("span", {className: "sev " + (h.compliant ? "ok" : "high"),
@@ -93,13 +98,22 @@ async function run() {
 function ask(finding) {
   pending = finding.path;
   $("confirm-text").textContent = `This changes ${finding.path} on the router from "${show(finding.found)}" to "${show(finding.expected)}", then runs a new audit.`;
-  $("confirm").showModal();
+  $("confirm").hidden = false;
+  $("no").focus();
 }
-$("no").onclick = () => $("confirm").close();
+function closeConfirm() { $("confirm").hidden = true; }
+$("no").onclick = closeConfirm;
+$("confirm").onkeydown = e => {
+  if (e.key === "Escape") closeConfirm();
+  if (e.key === "Tab") {  // keep the keyboard inside the question
+    e.preventDefault();
+    (document.activeElement === $("no") ? $("yes") : $("no")).focus();
+  }
+};
 $("yes").onclick = async () => {
   $("yes").disabled = true;
-  try { await api("/api/restore", {path: pending}); $("confirm").close(); tab("t-find"); await run(); }
-  catch (err) { $("confirm").close(); fail(err); }
+  try { await api("/api/restore", {path: pending}); closeConfirm(); tab("t-find"); await run(); }
+  catch (err) { closeConfirm(); fail(err); }
   $("yes").disabled = false;
 };
 $("run").onclick = run;
@@ -108,14 +122,14 @@ tabs.forEach((t, i) => {
   t.onclick = () => tab(t.id);
   t.onkeydown = e => {
     const step = {ArrowRight: 1, ArrowLeft: -1}[e.key];
-    if (step) { const next = tabs.at((i + step) % tabs.length); tab(next.id); next.focus(); }
+    if (step) { const next = tabs[(i + step + tabs.length) % tabs.length]; tab(next.id); next.focus(); }
   };
 });
 tab("t-find"); drawHistory();
 $("p-find").append(el("p", {className: "empty", textContent: "Discrepancies appear here after an audit."}));
 api("/api/status").then(s => {
   $("address").textContent = s.address; $("webex").textContent = s.webex ? "on" : "not set up";
-  $("p-yang").replaceChildren(el("div", {className: "two"},
+  fill($("p-yang"), el("div", {className: "two"},
     el("div", {}, el("h2", {textContent: "YANG model: the rules"}), el("pre", {textContent: s.yang, tabIndex: 0})),
     el("div", {}, el("h2", {textContent: "Baseline: the approved values"}), el("pre", {textContent: JSON.stringify(s.baseline, null, 2), tabIndex: 0}))));
   history = s.history; drawHistory(); if (history.length) draw(history[0]);
