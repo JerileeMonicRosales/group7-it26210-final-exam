@@ -1,171 +1,162 @@
-"""NETCONF module: pull the running-config, read it, and push approved values.
+"""Compliance module: read the YANG standard and compare a router against it.
 
-Grown out of netconf_l1_automation.py (Project Activity 5). The connection
-settings, get-config and edit-config steps are the same; parsing is new.
+Two checks are made for every setting:
+  1. YANG rule   - does the value obey the model (mandatory, pattern, length)?
+  2. Baseline    - is it the value that was approved for this router?
 """
-import os
-from contextlib import contextmanager
-from xml.sax.saxutils import escape
+import json
+import re
+from pathlib import Path
 
-from lxml import etree
-from ncclient import manager
+from pyang import context, repository
 
-SIMULATOR_CAPABILITY = "urn:g7:simulator"
-IETF_INTERFACES = "urn:ietf:params:xml:ns:yang:ietf-interfaces"
-IETF_IP = "urn:ietf:params:xml:ns:yang:ietf-ip"
-XE_NATIVE = "http://cisco.com/ns/yang/Cisco-IOS-XE-native"
-XE_HTTP = "http://cisco.com/ns/yang/Cisco-IOS-XE-http"
-NETCONF_BASE = "urn:ietf:params:xml:ns:netconf:base:1.0"
-SECRET_TAGS = {"password", "secret", "key-string", "community", "key"}
+HERE = Path(__file__).resolve().parent
+YANG_FILE = HERE / "yang" / "g7-network-baseline.yang"
+BASELINE_FILE = HERE / "baseline.json"
+ROOT_KEY = "g7-network-baseline:baseline"
+SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
+# Only these settings are safe for an L1 engineer to restore with one click.
+L1_FIXABLE = {"hostname", "domain-name", "http-server", "https-server",
+              "description", "enabled"}
 
 
-def router_settings():
-    """Defaults match the DEVASC lab CSR1000v; environment variables win."""
+# ---------------------------------------------------------------------------
+# Reading the rules out of the YANG module
+# ---------------------------------------------------------------------------
+def load_model(path=YANG_FILE):
+    """Parse the module with pyang and return {container: {leaf: rule}}."""
+    ctx = context.Context(repository.FileRepository(str(Path(path).parent)))
+    module = ctx.add_module(str(path), Path(path).read_text(encoding="utf-8"))
+    ctx.validate()
+    errors = [e for e in ctx.errors if e[1] not in ("UNUSED_IMPORT",)]
+    if module is None or errors:
+        raise ValueError(f"YANG module is not valid: {errors}")
+
+    typedefs = {t.arg: t.search_one("type") for t in module.search("typedef")}
+    baseline = module.search_one("container", "baseline")
+    rules = {}
+    for group in baseline.substmts:
+        if group.keyword in ("container", "list"):
+            rules[group.arg] = {leaf.arg: _leaf_rule(leaf, typedefs)
+                                for leaf in group.search("leaf")}
+    return rules
+
+
+def _leaf_rule(leaf, typedefs):
+    type_stmt = leaf.search_one("type")
+    type_stmt = typedefs.get(type_stmt.arg.split(":")[-1], type_stmt)
+    length = type_stmt.search_one("length")
+    mandatory = leaf.search_one("mandatory")
+    description = leaf.search_one("description")
+    severity = next((s.arg for s in leaf.substmts
+                     if isinstance(s.keyword, tuple) and s.keyword[1] == "severity"),
+                    "medium")
     return {
-        "host": os.getenv("NC_HOST", "192.168.56.101"),
-        "port": int(os.getenv("NC_PORT", "830")),
-        "username": os.getenv("NC_USER", "cisco"),
-        "password": os.getenv("NC_PASS", "cisco123!"),
-        "hostkey_verify": False,
-        "allow_agent": False,
-        "look_for_keys": False,
-        "timeout": 30,
-        "device_params": {"name": "csr"},
+        "type": type_stmt.arg,
+        "patterns": [p.arg for p in type_stmt.search("pattern")],
+        "length": tuple(int(n) for n in length.arg.split("..")) if length else None,
+        "mandatory": mandatory is not None and mandatory.arg == "true",
+        "severity": severity,
+        "why": " ".join(description.arg.split()) if description else "",
     }
 
 
-@contextmanager
-def connect():
-    with manager.connect(**router_settings()) as session:
-        yield session
-
-
-def is_simulator(session):
-    return any(SIMULATOR_CAPABILITY in cap for cap in session.server_capabilities)
-
-
-def get_running_config(session):
-    """Send <get-config> for the running datastore and return the raw XML."""
-    return session.get_config(source="running").data_xml
+def check_value(rule, value):
+    """Return why a value breaks its YANG rule, or None when it is valid."""
+    if value is None:
+        return "Required by the YANG model but not configured" if rule["mandatory"] else None
+    if rule["type"] == "boolean":
+        return None if isinstance(value, bool) else "Must be true or false"
+    if not isinstance(value, str):
+        return "Must be text"
+    if any(not re.fullmatch(p, value) for p in rule["patterns"]):
+        return "Does not match the pattern in the YANG model"
+    if rule["length"] and not rule["length"][0] <= len(value) <= rule["length"][1]:
+        return "Must be {} to {} characters long".format(*rule["length"])
+    return None
 
 
 # ---------------------------------------------------------------------------
-# Reading the XML
+# The approved baseline
 # ---------------------------------------------------------------------------
-def _root(xml_text):
-    if isinstance(xml_text, str):
-        xml_text = xml_text.encode("utf-8")
-    parser = etree.XMLParser(remove_blank_text=True, resolve_entities=False,
-                             huge_tree=True)
-    return etree.fromstring(xml_text, parser)
+def model_violations(rules, config):
+    """Every place where a configuration breaks the YANG model."""
+    return [(path, problem) for path, rule, value in _walk(rules, config)
+            for problem in [check_value(rule, value)] if problem]
 
 
-def _child(node, *path):
-    """Follow a path of tag names, ignoring XML namespaces."""
-    for tag in path:
-        if node is None:
-            return None
-        node = next((c for c in node if isinstance(c.tag, str)
-                     and etree.QName(c).localname == tag), None)
-    return node
+def _walk(rules, config):
+    """Yield (path, rule, value) for every leaf the model defines."""
+    for group in ("system", "services"):
+        for leaf, rule in rules[group].items():
+            yield f"{group}/{leaf}", rule, config.get(group, {}).get(leaf)
+    for item in config.get("interface", []):
+        for leaf, rule in rules["interface"].items():
+            if leaf != "name":
+                yield f"interface[{item['name']}]/{leaf}", rule, item.get(leaf)
 
 
-def _text(node, *path):
-    found = _child(node, *path)
-    if found is None or found.text is None:
-        return None
-    return found.text.strip() or None
+def load_baseline(rules, path=BASELINE_FILE):
+    """Load the approved values and refuse a baseline that breaks the model."""
+    baseline = json.loads(Path(path).read_text(encoding="utf-8"))[ROOT_KEY]
+    problems = model_violations(rules, baseline)
+    if problems:
+        raise ValueError("baseline.json breaks the YANG model: " + "; ".join(
+            f"{path}: {problem}" for path, problem in problems))
+    return baseline
 
 
-def _boolean(value, default):
-    return default if value is None else value.lower() == "true"
+# ---------------------------------------------------------------------------
+# The audit
+# ---------------------------------------------------------------------------
+def audit(rules, baseline, running):
+    """Compare a parsed running-config with the model and the baseline."""
+    findings = []
+    checks = 0
+    live = {i["name"]: i for i in running["interface"]}
+    approved = {i["name"]: i for i in baseline["interface"]}
 
+    def add(path, kind, rule, expected, found, reason):
+        leaf = path.rsplit("/", 1)[-1]
+        findings.append({
+            "path": path, "kind": kind, "severity": rule["severity"],
+            "expected": expected, "found": found, "reason": reason,
+            "why": rule["why"],
+            "fixable": leaf in L1_FIXABLE and expected is not None,
+        })
 
-def parse_running_config(xml_text):
-    """Turn the router's XML into the shape defined by g7-network-baseline."""
-    root = _root(xml_text)
-    native = root.find(f".//{{{XE_NATIVE}}}native")
-    interfaces = root.find(f".//{{{IETF_INTERFACES}}}interfaces")
-    if native is None or interfaces is None:
-        raise ValueError("The reply has no Cisco-IOS-XE-native or "
-                         "ietf-interfaces data. Is netconf-yang enabled?")
+    def compare(path, rule, expected, found):
+        nonlocal checks
+        checks += 1
+        problem = check_value(rule, found)
+        if problem:
+            add(path, "YANG rule", rule, expected, found, problem)
+        elif expected != found:
+            add(path, "Baseline", rule, expected, found,
+                "Differs from the approved value")
 
-    config = {
-        "system": {"hostname": _text(native, "hostname"),
-                   "domain-name": _text(native, "ip", "domain", "name")},
-        # IOS XE leaves these out of the reply when they are not configured.
-        "services": {
-            "http-server": _boolean(_text(native, "ip", "http", "server"), False),
-            "https-server": _boolean(
-                _text(native, "ip", "http", "secure-server"), False)},
-        "interface": [],
-    }
-    for item in interfaces:
-        if not isinstance(item.tag, str):
+    for group in ("system", "services"):
+        for leaf, rule in rules[group].items():
+            compare(f"{group}/{leaf}", rule, baseline[group].get(leaf),
+                    running[group].get(leaf))
+
+    presence = {"severity": "high",
+                "why": "Interfaces may only be added or removed through a change request."}
+    for name in sorted(set(approved) | set(live)):
+        path = f"interface[{name}]"
+        if name not in live or name not in approved:
+            checks += 1
+            missing = name not in live
+            add(path, "Baseline", presence, "present" if missing else None,
+                None if missing else "present",
+                "Approved interface is missing" if missing
+                else "Interface is not in the approved baseline")
             continue
-        entry = {
-            "name": _text(item, "name"),
-            "description": _text(item, "description"),
-            "enabled": _boolean(_text(item, "enabled"), True),
-            "ipv4-address": _text(item, "ipv4", "address", "ip"),
-            "netmask": _text(item, "ipv4", "address", "netmask"),
-        }
-        config["interface"].append(
-            {k: v for k, v in entry.items() if v is not None})
-    config["system"] = {k: v for k, v in config["system"].items() if v is not None}
-    return config
+        for leaf, rule in rules["interface"].items():
+            if leaf != "name":
+                compare(f"{path}/{leaf}", rule, approved[name].get(leaf),
+                        live[name].get(leaf))
 
-
-def redact(xml_text):
-    """Indent the XML and hide passwords before it is shown or saved."""
-    root = _root(xml_text)
-    for node in root.iter():
-        if (isinstance(node.tag, str) and len(node) == 0 and node.text
-                and etree.QName(node).localname in SECRET_TAGS):
-            node.text = "***hidden***"
-    return etree.tostring(root, pretty_print=True, encoding="unicode")
-
-
-# ---------------------------------------------------------------------------
-# Restoring the approved value (extends the edit-config step of Activity 5)
-# ---------------------------------------------------------------------------
-def _interface_payload(name, body):
-    return (f'<config xmlns="{NETCONF_BASE}"><interfaces xmlns="{IETF_INTERFACES}">'
-            f"<interface><name>{escape(name)}</name>{body}</interface>"
-            "</interfaces></config>")
-
-
-def _native_payload(body):
-    return (f'<config xmlns="{NETCONF_BASE}"><native xmlns="{XE_NATIVE}">'
-            f"{body}</native></config>")
-
-
-def build_fix(path, baseline):
-    """Return the <edit-config> payload that restores one approved setting."""
-    parts = path.split("/")
-    if parts[0] == "system":
-        value = escape(baseline["system"][parts[1]])
-        if parts[1] == "hostname":
-            return _native_payload(f"<hostname>{value}</hostname>")
-        return _native_payload(f"<ip><domain><name>{value}</name></domain></ip>")
-    if parts[0] == "services":
-        tag = {"http-server": "server", "https-server": "secure-server"}[parts[1]]
-        value = str(baseline["services"][parts[1]]).lower()
-        return _native_payload(f'<ip><http xmlns="{XE_HTTP}">'
-                               f"<{tag}>{value}</{tag}></http></ip>")
-
-    # interface[<name>]/<leaf>, where <name> may itself contain a slash
-    name, leaf = path[len("interface["):].rsplit("]/", 1)
-    approved = next(i for i in baseline["interface"] if i["name"] == name)
-    if leaf == "description":
-        return _interface_payload(
-            name, f"<description>{escape(approved[leaf])}</description>")
-    if leaf == "enabled":
-        return _interface_payload(
-            name, f"<enabled>{str(approved[leaf]).lower()}</enabled>")
-    raise ValueError(f"{leaf} must be corrected by an L2 engineer")
-
-
-def push(session, payload):
-    """Send <edit-config>. The default operation is merge, so nothing else changes."""
-    return session.edit_config(target="running", config=payload).ok
+    findings.sort(key=lambda f: (SEVERITY_ORDER[f["severity"]], f["path"]))
+    return {"compliant": not findings, "checks": checks,
+            "passed": checks - len(findings), "findings": findings}

@@ -21,15 +21,9 @@ def same_page_only():
 
 def _explain(err):
     """Turn a technical failure into something an L1 engineer can act on."""
-    name = type(err).__name__
-    address = "{host}:{port}".format(**netconf_client.router_settings())
-    if name == "AuthenticationError":
-        return f"The router at {address} rejected the username or password."
-    if name in ("SSHError", "SSHUnknownHostError", "SessionCloseError",
-                "TimeoutError", "ConnectionRefusedError", "TimeoutExpiredError", "timeout"):
-        return (f"No NETCONF answer from {address}. Check that the CSR1000v is "
-                "running and that netconf-yang is enabled.")
-    return f"{name}: {err}"
+    if isinstance(err, netconf_client.NetconfClientError):
+        return str(err)
+    return f"{type(err).__name__}: {err}"
 
 
 @app.get("/")
@@ -39,7 +33,7 @@ def index():
 
 @app.get("/api/status")
 def status():
-    settings = netconf_client.router_settings()
+    settings = netconf_client.connection_settings()
     return jsonify(address=f"{settings['host']}:{settings['port']}",
                    webex=bool(os.getenv("WEBEX_TOKEN") and os.getenv("WEBEX_ROOM_ID")),
                    yang=compliance.YANG_FILE.read_text(encoding="utf-8"),

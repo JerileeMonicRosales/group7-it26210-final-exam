@@ -10,7 +10,7 @@ pipeline {
             steps {
                 sh '''
                     python3 -m venv .venv
-                    .venv/bin/pip install --quiet -r requirements-ci.txt
+                    .venv/bin/pip install --quiet -r requirements.txt
                 '''
             }
         }
@@ -18,7 +18,7 @@ pipeline {
             steps { sh '.venv/bin/pyang yang/g7-network-baseline.yang' }
         }
         stage('Unit tests') {
-            steps { sh '.venv/bin/python -m xmlrunner discover -v -o test-results' }
+            steps { sh '.venv/bin/python -m pytest -v --junitxml=test-results/results.xml' }
         }
         stage('Smoke audit') {
             // The drifted simulator must make the auditor exit with 1 (discrepancies found).
@@ -28,7 +28,7 @@ pipeline {
                     trap "kill $SIM" EXIT
                     sleep 3
                     CODE=0
-                    NC_HOST=127.0.0.1 NC_PORT=8300 .venv/bin/python auditor.py --no-alert || CODE=$?
+                    DEVICE_HOST=127.0.0.1 DEVICE_PORT=8300 DEVICE_USER=cisco DEVICE_PASS=cisco123! .venv/bin/python auditor.py --no-alert || CODE=$?
                     test "$CODE" -eq 1
                 '''
             }

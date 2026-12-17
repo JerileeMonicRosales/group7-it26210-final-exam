@@ -1,33 +1,49 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<rpc-reply xmlns="urn:ietf:params:xml:ns:netconf:base:1.0"
-           message-id="101">
-    <data>
-        <native xmlns="http://cisco.com/ns/yang/Cisco-IOS-XE-native">
-            <hostname>R1</hostname>
-        </native>
-
-        <interfaces xmlns="urn:ietf:params:xml:ns:yang:ietf-interfaces">
-            <interface>
-                <name>Lo1</name>
-                <enabled>true</enabled>
-                <ipv4 xmlns="urn:ietf:params:xml:ns:yang:ietf-ip">
-                    <address>
-                        <ip>1.1.1.1</ip>
-                        <netmask>255.255.255.0</netmask>
-                    </address>
-                </ipv4>
-            </interface>
-
-            <interface>
-                <name>Lo2</name>
-                <enabled>true</enabled>
-                <ipv4 xmlns="urn:ietf:params:xml:ns:yang:ietf-ip">
-                    <address>
-                        <ip>2.2.2.2</ip>
-                        <netmask>255.255.255.0</netmask>
-                    </address>
-                </ipv4>
-            </interface>
-        </interfaces>
-    </data>
-</rpc-reply>
+<data xmlns="urn:ietf:params:xml:ns:netconf:base:1.0">
+  <native xmlns="http://cisco.com/ns/yang/Cisco-IOS-XE-native">
+    <version>16.9</version>
+    <hostname>CSR1kv-L1</hostname>
+    <username>
+      <name>cisco</name>
+      <privilege>15</privilege>
+      <password>
+        <encryption>0</encryption>
+        <password>cisco123!</password>
+      </password>
+    </username>
+    <ip>
+      <domain>
+        <name>example.netacad.com</name>
+      </domain>
+      <http xmlns="http://cisco.com/ns/yang/Cisco-IOS-XE-http">
+        <authentication>
+          <local/>
+        </authentication>
+        <server>false</server>
+        <secure-server>true</secure-server>
+      </http>
+    </ip>
+  </native>
+  <interfaces xmlns="urn:ietf:params:xml:ns:yang:ietf-interfaces">
+    <interface>
+      <name>GigabitEthernet1</name>
+      <description>Customer link - updated via INC-0001</description>
+      <type xmlns:ianaift="urn:ietf:params:xml:ns:yang:iana-if-type">ianaift:ethernetCsmacd</type>
+      <enabled>true</enabled>
+      <ipv4 xmlns="urn:ietf:params:xml:ns:yang:ietf-ip"></ipv4>
+      <ipv6 xmlns="urn:ietf:params:xml:ns:yang:ietf-ip"/>
+    </interface>
+    <interface>
+      <name>Loopback100</name>
+      <description>Created via INC-0001</description>
+      <type xmlns:ianaift="urn:ietf:params:xml:ns:yang:iana-if-type">ianaift:softwareLoopback</type>
+      <enabled>true</enabled>
+      <ipv4 xmlns="urn:ietf:params:xml:ns:yang:ietf-ip">
+        <address>
+          <ip>10.100.1.1</ip>
+          <netmask>255.255.255.0</netmask>
+        </address>
+      </ipv4>
+      <ipv6 xmlns="urn:ietf:params:xml:ns:yang:ietf-ip"/>
+    </interface>
+  </interfaces>
+</data>

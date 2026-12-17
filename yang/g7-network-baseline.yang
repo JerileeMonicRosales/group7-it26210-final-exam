@@ -1,0 +1,102 @@
+module g7-network-baseline {
+  yang-version 1.1;
+  namespace "urn:ust:devasc:g7:network-baseline";
+  prefix g7;
+
+  organization "IT26210 DEVASC - Group 7";
+  contact "Group 7, College of Information and Computing Sciences, UST";
+  description
+    "The configuration standard that every audited router must follow.
+     The auditor reads the rules (mandatory, pattern, length, type) and the
+     severity of each rule directly from this file.";
+
+  revision 2026-12-15 {
+    description "First version for the Automated Network Configuration Auditor.";
+  }
+
+  extension severity {
+    argument level;
+    description
+      "How urgent a discrepancy on this leaf is: high, medium or low.";
+  }
+
+  typedef ipv4-address {
+    type string {
+      pattern '((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}'
+            + '(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])';
+    }
+    description "Dotted-decimal IPv4 address.";
+  }
+
+  container baseline {
+    description "Settings that the auditor checks on each router.";
+
+    container system {
+      description "Device-wide identity settings.";
+      leaf hostname {
+        type string {
+          pattern 'CSR1kv(-[A-Za-z0-9]+)*';
+        }
+        mandatory true;
+        g7:severity "high";
+        description
+          "Must start with CSR1kv so that engineers can identify the device.";
+      }
+      leaf domain-name {
+        type string {
+          length "1..253";
+        }
+        g7:severity "low";
+        description "DNS domain used by the router, for example for SSH keys.";
+      }
+    }
+
+    container services {
+      description "Management services running on the router.";
+      leaf http-server {
+        type boolean;
+        g7:severity "high";
+        description "Plain HTTP management sends credentials unencrypted.";
+      }
+      leaf https-server {
+        type boolean;
+        g7:severity "medium";
+        description "Encrypted web and RESTCONF management.";
+      }
+    }
+
+    list interface {
+      key "name";
+      description "Layer 3 interfaces on the router.";
+      leaf name {
+        type string;
+        description "Interface name, for example GigabitEthernet1.";
+      }
+      leaf description {
+        type string {
+          length "5..200";
+        }
+        mandatory true;
+        g7:severity "medium";
+        description
+          "Every interface must say what it is for, in 5 to 200 characters.";
+      }
+      leaf enabled {
+        type boolean;
+        mandatory true;
+        g7:severity "high";
+        description "true = no shutdown, false = shutdown.";
+      }
+      leaf ipv4-address {
+        type g7:ipv4-address;
+        g7:severity "high";
+        description "Static IPv4 address. Absent when the port uses DHCP.";
+      }
+      leaf netmask {
+        type g7:ipv4-address;
+        g7:severity "high";
+        description "Subnet mask of the static IPv4 address.";
+      }
+    }
+  }
+}

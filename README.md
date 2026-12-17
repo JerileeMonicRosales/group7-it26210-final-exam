@@ -1,33 +1,83 @@
 # Automated Network Configuration Auditor
-Python tool that pulls a device's running-config via NETCONF, compares it with a YANG-based baseline (`baseline.json`), and alerts L1 engineers through the Webex Teams API when drift is found. Read-only: it never changes the device.
 
-## Setup
-```
-python -m venv venv && source venv/bin/activate   # Windows: venv\Scripts\activate
+Pulls the running-config of a Cisco IOS XE router over NETCONF, compares it with a
+YANG data model and an approved baseline, and alerts Level 1 Support Engineers on
+Webex when something does not match. Engineers work from a web dashboard.
+
+IT26210 (DEVASC) final project, Group 7: Jerilee Monic Rosales, Gabrielle Teresse
+Comillas, Mickaela Lasala, Hazel Ann Sy.
+
+## How it works
+
+1. `netconf_client.py` sends `<get-config>` to the router on port 830 (SSH), and
+   `config_parser.py` turns the XML reply into structured data.
+2. `compliance.py` reads the rules from `yang/g7-network-baseline.yang` with pyang and
+   the approved values from `baseline.json`, then compares the router with both.
+3. `webex_notifier.py` posts the discrepancies to the L1 support space.
+4. `app.py` and the web page show the result. L1 can restore safe settings
+   with `<edit-config>`; anything else is marked "Escalate to L2".
+
+| File | Purpose |
+| --- | --- |
+| `app.py` | Web server for the dashboard |
+| `templates/index.html` | Page structure |
+| `static/style.css` | Page design |
+| `static/playfair-display.woff2` | Heading font (SIL Open Font License) |
+| `static/script.js` | Page behavior: runs audits, draws results, restores values |
+| `auditor.py` | Runs one audit; also the command line used by Jenkins |
+| `netconf_client.py` | Connects to the router and pulls the running-config |
+| `config_parser.py` | Reads the XML, hides passwords, builds restore changes |
+| `compliance.py` | YANG rules and comparison |
+| `webex_notifier.py` | Webex alert |
+| `yang/g7-network-baseline.yang` | The standard: rules and severities |
+| `baseline.json` | The approved values for this router |
+| `router_simulator.py` | NETCONF server for tests and rehearsal only |
+| `tests/` | 54 unit and integration tests |
+| `Jenkinsfile` | Install, validate YANG, test, smoke audit |
+
+## Install
+
+Needs Python 3.8 or newer (the DEVASC VM is fine).
+
+```bash
+git clone https://github.com/JerileeMonicRosales/group7-it26210-final-exam.git
+cd group7-it26210-final-exam
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env    # fill in device + Webex values
-streamlit run app.py   # Streamlit UI
-python app_flask.py      # Flask UI (HTML/CSS), open http://127.0.0.1:5000
-pytest -v
+cp .env.example .env        # then fill in the router and Webex values
 ```
-## Files
-`auditor.py` core logic · `app.py` dashboard · `test_auditor.py` unit tests · `Jenkinsfile` CI (GitHub webhook -> pytest -> Webex) · `baseline.json` expected config
-Add screenshots and your team's Scrum roles here before submitting.
 
-## Interfaces (GUI and CLI)
-- **GUI:** `python app_flask.py` (Flask + HTML/CSS) or `streamlit run app.py`
-- **CLI:** `python cli.py --demo` or `python cli.py --host 10.10.20.48 --user developer` (add `--no-webex` or `--json`). Exits with code 1 when drift is found.
+On the router: `configure terminal`, then `netconf-yang`.
 
-## NETCONF client (`netconf_client.py`)
-Opens a NETCONF session over SSH (port 830), checks that the device advertises the YANG models the auditor needs (`ietf-interfaces`, `Cisco-IOS-XE-native`), and pulls the running-config with a `<get-config>` subtree filter. Read-only: it never sends `<edit-config>`.
+## Run
 
-Connection settings come from `.env` (`DEVICE_HOST`, `DEVICE_PORT`, `DEVICE_USER`, `DEVICE_PASS`; the `NC_*` names also work). Without them it uses the DEVASC lab router (`192.168.56.101:830`, user `cisco`). The password is never stored in code: set it in `.env` or the client asks for it.
-
-Functions used by the dashboard and `compliance.py`: `router_settings()`, `connect()`, `get_running_config(session)`, `is_simulator(session)`.
+```bash
+python3 app.py              # open http://localhost:5000
+python3 auditor.py          # or audit once from the terminal
+python3 netconf_client.py   # or only print the running-config
 ```
-python netconf_client.py                   # pull and print the running-config
-python netconf_client.py --capabilities    # also list every capability the device advertises
-python netconf_client.py --save            # also save it to reports/ (ignored by git)
-python -m pytest test_netconf_client.py -v # unit tests, no device needed
+
+`auditor.py` exits with 0 (compliant), 1 (discrepancies found) or 2 (could not run).
+
+### Without a router
+
+```bash
+python3 router_simulator.py                          # terminal 1
+DEVICE_HOST=127.0.0.1 DEVICE_PORT=8300 python3 app.py  # terminal 2
 ```
-Wrong credentials, an unreachable host, a timeout, or missing YANG support end with a clear message and exit code 2.
+
+The dashboard shows a yellow banner for every simulator audit.
+
+## Test
+
+```bash
+python3 -m pytest -v
+```
+
+## Security
+
+- Tokens and passwords come from environment variables. `.env` is never committed.
+- Passwords are hidden before the running-config is displayed or saved.
+- The dashboard listens on 127.0.0.1 only and has no login, so it is for lab use.
+- SSH host keys are not verified, because lab routers are rebuilt often.

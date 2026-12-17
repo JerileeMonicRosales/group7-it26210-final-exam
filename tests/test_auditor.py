@@ -1,517 +1,203 @@
+"""Unit and integration tests. Run: python3 -m pytest -v"""
+import copy
+import os
+import tempfile
+import unittest
 from pathlib import Path
-from unittest.mock import patch, MagicMock
-import xml.etree.ElementTree as ET
-
-import pytest
-import requests
-
-import auditor as A
-import webex_notifier as W
-
-
-# ============================================================
-# TEST FIXTURES
-# ============================================================
-
-TEST_DIR = Path(__file__).resolve().parent
-
-COMPLIANT_XML = (
-    TEST_DIR / "sample_compliant.xml"
-).read_text(encoding="utf-8")
-
-DRIFTED_XML = (
-    TEST_DIR / "sample_drifted.xml"
-).read_text(encoding="utf-8")
-
-
-BASE = {
-    "hostname": "R1",
-    "interfaces": {
-        "Lo1": {
-            "enabled": True,
-            "ip": "1.1.1.1",
-            "netmask": "255.255.255.0"
-        },
-        "Lo2": {
-            "enabled": True,
-            "ip": "2.2.2.2",
-            "netmask": "255.255.255.0"
-        }
-    }
-}
-
-
-# ============================================================
-# A. XML PARSING TESTS
-# ============================================================
-
-def test_parse():
-    """TC01: Parse a complete compliant NETCONF response."""
-
-    assert A.parse_config(COMPLIANT_XML) == BASE
-
-
-def test_parse_hostname():
-    """TC02: Extract the hostname correctly."""
-
-    actual = A.parse_config(COMPLIANT_XML)
-
-    assert actual["hostname"] == "R1"
-
-
-def test_parse_interfaces():
-    """TC03: Extract all interface names and configurations."""
-
-    actual = A.parse_config(COMPLIANT_XML)
-
-    assert set(actual["interfaces"]) == {"Lo1", "Lo2"}
-
-    assert actual["interfaces"]["Lo1"]["enabled"] is True
-    assert actual["interfaces"]["Lo1"]["ip"] == "1.1.1.1"
-    assert actual["interfaces"]["Lo2"]["ip"] == "2.2.2.2"
-
-
-def test_parse_invalid_xml():
-    """TC04: Detect malformed XML."""
-
-    with pytest.raises(ET.ParseError):
-        A.parse_config("<data><invalid></data>")
-
-
-# ============================================================
-# B. CONFIGURATION COMPARISON TESTS
-# ============================================================
-
-def test_no_drift():
-    """TC05: Compliant configuration produces no discrepancies."""
-
-    actual = A.parse_config(COMPLIANT_XML)
-
-    assert A.compare(BASE, actual) == []
-
-
-def test_hostname_drift():
-    """TC06: Incorrect hostname is classified as Low."""
-
-    actual = A.parse_config(COMPLIANT_XML)
-    actual["hostname"] = "UNAUTHORIZED"
-
-    issues = A.compare(BASE, actual)
-
-    assert len(issues) == 1
-    assert issues[0]["path"] == "native/hostname"
-    assert issues[0]["severity"] == "Low"
-
-
-def test_enabled_drift():
-    """TC07: Incorrect interface status is classified as Medium."""
-
-    actual = A.parse_config(COMPLIANT_XML)
-    actual["interfaces"]["Lo1"]["enabled"] = False
-
-    issues = A.compare(BASE, actual)
-
-    assert len(issues) == 1
-    assert issues[0]["severity"] == "Medium"
-    assert issues[0]["expected"] is True
-    assert issues[0]["actual"] is False
-
-
-def test_drift_detected():
-    """TC08: Incorrect IP address is classified as High."""
-
-    actual = A.parse_config(COMPLIANT_XML)
-    actual["interfaces"]["Lo1"]["ip"] = "9.9.9.9"
-
-    issues = A.compare(BASE, actual)
-
-    assert len(issues) == 1
-    assert issues[0]["severity"] == "High"
-    assert issues[0]["expected"] == "1.1.1.1"
-    assert issues[0]["actual"] == "9.9.9.9"
-
-
-def test_netmask_drift():
-    """TC09: Incorrect subnet mask is classified as High."""
-
-    actual = A.parse_config(COMPLIANT_XML)
-    actual["interfaces"]["Lo1"]["netmask"] = "255.255.0.0"
-
-    issues = A.compare(BASE, actual)
-
-    assert len(issues) == 1
-    assert issues[0]["severity"] == "High"
-
-
-def test_missing_interface_is_critical():
-    """TC10: Missing interface is classified as Critical."""
-
-    actual = A.parse_config(COMPLIANT_XML)
-    del actual["interfaces"]["Lo2"]
-
-    issues = A.compare(BASE, actual)
-
-    assert len(issues) == 1
-    assert issues[0]["path"] == "interfaces/Lo2"
-    assert issues[0]["severity"] == "Critical"
-
-
-def test_multiple_discrepancies():
-    """TC11: Detect all five intentional discrepancies."""
-
-    actual = A.parse_config(DRIFTED_XML)
-
-    issues = A.compare(BASE, actual)
-
-    assert len(issues) == 5
-
-    severities = [issue["severity"] for issue in issues]
-
-    assert severities.count("Low") == 1
-    assert severities.count("Medium") == 1
-    assert severities.count("High") == 2
-    assert severities.count("Critical") == 1
-
-
-# ============================================================
-# C. WEBEX ALERT FORMATTING TESTS
-# ============================================================
-
-def test_alert_device_details():
-    """TC12: Alert includes the device and discrepancy count."""
-
-    issues = A.compare(BASE, A.parse_config(DRIFTED_XML))
-
-    message = W.build_alert(issues, "CSR1000v-LAB")
-
-    assert "CSR1000v-LAB" in message
-    assert "Total discrepancies:** 5" in message
-
-
-def test_alert_discrepancy_details():
-    """TC13: Alert includes severity, expected and actual values."""
-
-    issues = A.compare(BASE, A.parse_config(DRIFTED_XML))
-
-    message = W.build_alert(issues, "CSR1000v-LAB")
-
-    for issue in issues:
-        assert issue["path"] in message
-        assert issue["severity"] in message
-        assert str(issue["expected"]) in message
-        assert str(issue["actual"]) in message
-
-
-def test_alert_recommended_action():
-    """TC14: Alert includes recommended corrective action."""
-
-    message = W.build_alert([], "CSR1000v-LAB")
-
-    assert "Recommended Action" in message
-    assert "authorization" in message
-
-
-# ============================================================
-# D. WEBEX API INTEGRATION TESTS
-# ============================================================
-
-def test_webex_requires_credentials(monkeypatch):
-    """TC15: Missing credentials prevent an API request."""
-
-    monkeypatch.delenv("WEBEX_TOKEN", raising=False)
-    monkeypatch.delenv("WEBEX_ROOM_ID", raising=False)
-
-    with patch("webex_notifier.requests.post") as mock_post:
-
-        success, detail = W.send_webex_alert("Test alert")
-
-        assert success is False
-        assert "missing" in detail
-        mock_post.assert_not_called()
-
-
-def test_webex_post():
-    """TC16: Successful API request contains correct details."""
-
-    with patch(
-        "webex_notifier.requests.post",
-        return_value=MagicMock(status_code=200)
-    ) as mock_post:
-
-        success, detail = W.send_webex_alert(
-            "Test alert", "test-token", "test-room"
-        )
-
-        assert success is True
-        assert detail == "HTTP 200"
-
-        mock_post.assert_called_once_with(
-            W.WEBEX_URL,
-            headers={
-                "Authorization": "Bearer test-token",
-                "Content-Type": "application/json"
-            },
-            json={
-                "roomId": "test-room",
-                "markdown": "Test alert"
-            },
-            timeout=15
-        )
-
-
-def test_webex_environment_credentials(monkeypatch):
-    """TC17: Credentials are retrieved from environment variables."""
-
-    monkeypatch.setenv("WEBEX_TOKEN", "env-token")
-    monkeypatch.setenv("WEBEX_ROOM_ID", "env-room")
-
-    with patch(
-        "webex_notifier.requests.post",
-        return_value=MagicMock(status_code=200)
-    ) as mock_post:
-
-        success, _ = W.send_webex_alert("Test alert")
-
-        assert success is True
-
-        assert (
-            mock_post.call_args.kwargs["headers"]["Authorization"]
-            == "Bearer env-token"
-        )
-
-        assert (
-            mock_post.call_args.kwargs["json"]["roomId"]
-            == "env-room"
-        )
-
-
-def test_webex_unauthorized():
-    """TC18: Unauthorized API response is handled."""
-
-    with patch(
-        "webex_notifier.requests.post",
-        return_value=MagicMock(status_code=401)
-    ):
-
-        success, detail = W.send_webex_alert(
-            "Test alert", "invalid-token", "test-room"
-        )
-
-        assert success is False
-        assert detail == "HTTP 401"
-
-
-def test_webex_server_error():
-    """TC19: Webex server failure is handled."""
-
-    with patch(
-        "webex_notifier.requests.post",
-        return_value=MagicMock(status_code=500)
-    ):
-
-        success, detail = W.send_webex_alert(
-            "Test alert", "test-token", "test-room"
-        )
-
-        assert success is False
-        assert detail == "HTTP 500"
-
-
-def test_webex_timeout():
-    """TC20: API timeout does not crash the application."""
-
-    with patch(
-        "webex_notifier.requests.post",
-        side_effect=requests.exceptions.Timeout
-    ):
-
-        success, detail = W.send_webex_alert(
-            "Test alert", "test-token", "test-room"
-        )
-
-        assert success is False
-        assert "timed out" in detail
-
-
-def test_webex_connection_error():
-    """TC21: Network connection failure is handled."""
-
-    with patch(
-        "webex_notifier.requests.post",
-        side_effect=requests.exceptions.ConnectionError
-    ):
-
-        success, detail = W.send_webex_alert(
-            "Test alert", "test-token", "test-room"
-        )
-
-        assert success is False
-        assert "Unable to connect" in detail
-
-
-def test_webex_request_exception():
-    """TC22: Unexpected API request errors are handled."""
-
-    with patch(
-        "webex_notifier.requests.post",
-        side_effect=requests.exceptions.RequestException
-    ):
-
-        success, detail = W.send_webex_alert(
-            "Test alert", "test-token", "test-room"
-        )
-
-        assert success is False
-        assert "request failed" in detail
-
-
-# ============================================================
-# E. COMPONENT INTEGRATION TEST
-# ============================================================
-
-def test_audit_and_notification_integration():
-    """TC23: Parse, compare, format and send a mocked alert."""
-
-    actual = A.parse_config(DRIFTED_XML)
-    issues = A.compare(BASE, actual)
-
-    assert len(issues) == 5
-
-    message = A.build_alert(issues, "CSR1000v-LAB")
-
-    with patch(
-        "webex_notifier.requests.post",
-        return_value=MagicMock(status_code=200)
-    ) as mock_post:
-
-        success, detail = A.send_webex_alert(
-            message, "test-token", "test-room"
-        )
-
-        assert success is True
-        assert detail == "HTTP 200"
-        mock_post.assert_called_once()
-
-        assert (
-            mock_post.call_args.kwargs["json"]["markdown"]
-            == message
-        )
-
-
-
-
-# ============================================================
-# F. CENTRALIZED AUDIT RUNNER TESTS
-# ============================================================
-
-def test_run_audit_compliant():
-    """TC24: Compliant configuration does not trigger an alert."""
-
-    with patch.object(A, "load_baseline", return_value=BASE), \
-         patch.object(A, "get_running_config",
-                      return_value=COMPLIANT_XML), \
-         patch.object(A, "send_webex_alert") as mock_send:
-
-        result = A.run_audit(
-            host="test-router",
-            user="test-user",
-            password="test-password"
-        )
-
-        assert result["compliant"] is True
-        assert result["total_discrepancies"] == 0
-        assert result["issues"] == []
-        assert result["alert_message"] is None
-        assert result["notification"]["attempted"] is False
-
-        mock_send.assert_not_called()
-
-
-def test_run_audit_drift_notification():
-    """TC25: Configuration drift triggers a Webex alert."""
-
-    with patch.object(A, "load_baseline", return_value=BASE), \
-         patch.object(A, "get_running_config",
-                      return_value=DRIFTED_XML), \
-         patch.object(A, "send_webex_alert",
-                      return_value=(True, "HTTP 200")) as mock_send:
-
-        result = A.run_audit(
-            host="test-router",
-            user="test-user",
-            password="test-password"
-        )
-
-        assert result["compliant"] is False
-        assert result["total_discrepancies"] == 5
-        assert result["alert_message"] is not None
-        assert result["notification"]["attempted"] is True
-        assert result["notification"]["success"] is True
-
-        mock_send.assert_called_once()
-
-
-def test_run_audit_notification_disabled():
-    """TC26: Audit detects drift without sending a notification."""
-
-    with patch.object(A, "load_baseline", return_value=BASE), \
-         patch.object(A, "get_running_config",
-                      return_value=DRIFTED_XML), \
-         patch.object(A, "send_webex_alert") as mock_send:
-
-        result = A.run_audit(
-            host="test-router",
-            user="test-user",
-            password="test-password",
-            notify=False
-        )
-
-        assert result["total_discrepancies"] == 5
-        assert result["notification"]["attempted"] is False
-        assert result["notification"]["detail"] == (
-            "Webex notification disabled"
-        )
-
-        mock_send.assert_not_called()
-
-
-def test_run_audit_notification_failure():
-    """TC27: Audit results remain available if Webex fails."""
-
-    with patch.object(A, "load_baseline", return_value=BASE), \
-         patch.object(A, "get_running_config",
-                      return_value=DRIFTED_XML), \
-         patch.object(A, "send_webex_alert",
-                      return_value=(False, "HTTP 500")):
-
-        result = A.run_audit(
-            host="test-router",
-            user="test-user",
-            password="test-password"
-        )
-
-        assert result["compliant"] is False
-        assert result["total_discrepancies"] == 5
-        assert result["notification"]["attempted"] is True
-        assert result["notification"]["success"] is False
-        assert result["notification"]["detail"] == "HTTP 500"
-
-
-def test_run_audit_demo_mode():
-    """TC28: Demo audit runs without connecting to a router."""
-
-    with patch.object(A, "load_baseline", return_value=BASE), \
-         patch.object(A, "get_running_config") as mock_netconf, \
-         patch.object(A, "send_webex_alert") as mock_send:
-
-        result = A.run_audit(
-            demo=True,
-            notify=False
-        )
-
-        assert result["mode"] == "demo"
-        assert result["actual"] == A.DEMO_ACTUAL
-        assert result["notification"]["attempted"] is False
-
-        mock_netconf.assert_not_called()
-        mock_send.assert_not_called()
+from unittest import mock
+
+import app as dashboard
+import auditor
+import compliance
+import config_parser
+from router_simulator import Simulator
+
+TESTS = Path(__file__).resolve().parent
+
+
+def sample(name):
+    return (TESTS / f"sample_{name}.xml").read_text(encoding="utf-8")
+
+
+class YangModelTests(unittest.TestCase):
+    """The rules come from the YANG file, not from the Python code."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rules = compliance.load_model()
+
+    def test_rules_are_read_from_the_module(self):
+        rule = self.rules["system"]["hostname"]
+        self.assertTrue(rule["mandatory"])
+        self.assertEqual(rule["severity"], "high")
+        self.assertEqual(rule["patterns"], ["CSR1kv(-[A-Za-z0-9]+)*"])
+
+    def test_hostname_pattern(self):
+        rule = self.rules["system"]["hostname"]
+        self.assertIsNone(compliance.check_value(rule, "CSR1kv-L1"))
+        self.assertIsNotNone(compliance.check_value(rule, "Router"))
+
+    def test_missing_mandatory_value(self):
+        self.assertIn("Required", compliance.check_value(
+            self.rules["interface"]["description"], None))
+
+    def test_description_length(self):
+        self.assertIn("5 to 200", compliance.check_value(
+            self.rules["interface"]["description"], "x"))
+
+    def test_ipv4_typedef_is_followed(self):
+        rule = self.rules["interface"]["ipv4-address"]
+        self.assertIsNone(compliance.check_value(rule, "10.100.1.1"))
+        self.assertIsNotNone(compliance.check_value(rule, "10.100.1.999"))
+
+    def test_baseline_that_breaks_the_model_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bad = Path(folder) / "baseline.json"
+            bad.write_text(compliance.BASELINE_FILE.read_text().replace(
+                "CSR1kv-L1", "Router"))
+            with self.assertRaises(ValueError):
+                compliance.load_baseline(self.rules, bad)
+
+
+class ParserTests(unittest.TestCase):
+    def test_running_config_is_parsed(self):
+        config = config_parser.parse_running_config(sample("compliant"))
+        self.assertEqual(config["system"]["hostname"], "CSR1kv-L1")
+        self.assertIs(config["services"]["http-server"], False)
+        self.assertEqual(config["interface"][1]["ipv4-address"], "10.100.1.1")
+
+    def test_reply_without_config_is_an_error(self):
+        with self.assertRaises(ValueError):
+            config_parser.parse_running_config("<data/>")
+
+    def test_passwords_are_hidden(self):
+        shown = config_parser.redact(sample("compliant"))
+        self.assertNotIn("cisco123!", shown)
+        self.assertIn("***hidden***", shown)
+
+    def test_fix_payload_escapes_xml(self):
+        baseline = {"interface": [{"name": "Gi1", "description": "A & B <link>"}]}
+        payload = config_parser.build_fix("interface[Gi1]/description", baseline)
+        self.assertIn("A &amp; B &lt;link&gt;", payload)
+
+
+class AuditTests(unittest.TestCase):
+    def setUp(self):
+        self.rules = compliance.load_model()
+        self.baseline = compliance.load_baseline(self.rules)
+        self.good = config_parser.parse_running_config(sample("compliant"))
+
+    def findings(self, config):
+        return {f["path"]: f for f in
+                compliance.audit(self.rules, self.baseline, config)["findings"]}
+
+    def test_compliant_router_has_no_findings(self):
+        report = compliance.audit(self.rules, self.baseline, self.good)
+        self.assertTrue(report["compliant"])
+        self.assertEqual(report["passed"], report["checks"])
+
+    def test_every_seeded_discrepancy_is_found(self):
+        config = config_parser.parse_running_config(sample("drifted"))
+        self.assertEqual(set(self.findings(config)), {
+            "system/hostname", "services/http-server",
+            "interface[GigabitEthernet1]/description",
+            "interface[Loopback100]/enabled", "interface[Loopback999]"})
+
+    def test_valid_but_unapproved_value_is_baseline_drift(self):
+        config = copy.deepcopy(self.good)
+        config["system"]["hostname"] = "CSR1kv-LAB"
+        self.assertEqual(self.findings(config)["system/hostname"]["kind"], "Baseline")
+
+    def test_rule_break_is_reported_as_yang(self):
+        config = copy.deepcopy(self.good)
+        config["system"]["hostname"] = "Router"
+        self.assertEqual(self.findings(config)["system/hostname"]["kind"], "YANG rule")
+
+    def test_missing_interface_is_not_fixable_by_l1(self):
+        config = copy.deepcopy(self.good)
+        config["interface"].pop()
+        finding = self.findings(config)["interface[Loopback100]"]
+        self.assertFalse(finding["fixable"])
+
+
+class AlertTests(unittest.TestCase):
+    """What the audit runner hands to webex_notifier.py."""
+
+    def report(self, name):
+        rules = compliance.load_model()
+        result = compliance.audit(rules, compliance.load_baseline(rules),
+                                  config_parser.parse_running_config(sample(name)))
+        result.update(id=1, device="Router", simulator=False)
+        return result
+
+    @mock.patch("webex_notifier.send_webex_alert", return_value=(True, "HTTP 200"))
+    def test_discrepancies_are_sent(self, send):
+        self.assertEqual(auditor._alert(self.report("drifted"))["status"], "sent")
+        message = send.call_args.args[0]
+        self.assertIn("**Total discrepancies:** 5", message)
+        self.assertIn("system/hostname", message)
+
+    @mock.patch("webex_notifier.send_webex_alert")
+    def test_compliant_router_sends_nothing(self, send):
+        self.assertEqual(auditor._alert(self.report("compliant"))["status"], "not_needed")
+        send.assert_not_called()
+
+    @mock.patch("webex_notifier.send_webex_alert",
+                return_value=(False, "Unable to connect to the Webex API"))
+    def test_no_internet_does_not_crash(self, _send):
+        self.assertEqual(auditor._alert(self.report("drifted"))["status"], "failed")
+
+
+class EndToEndTests(unittest.TestCase):
+    """Dashboard -> ncclient -> SSH -> NETCONF server, and back."""
+
+    def setUp(self):
+        self.simulator = Simulator(port=0).start()
+        self.addCleanup(self.simulator.stop)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        env = {"DEVICE_HOST": "127.0.0.1", "DEVICE_PORT": str(self.simulator.port),
+               "DEVICE_USER": "cisco", "DEVICE_PASS": "cisco123!",
+               "WEBEX_TOKEN": "", "WEBEX_ROOM_ID": ""}
+        for patch in (mock.patch.dict(os.environ, env),
+                      mock.patch.object(auditor, "REPORT_DIR", Path(folder.name))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.client = dashboard.app.test_client()
+
+    def post(self, url, body, **kwargs):
+        return self.client.post(url, json=body, headers={"X-Auditor": "dashboard"}, **kwargs)
+
+    def test_audit_restore_audit(self):
+        report = self.post("/api/audit", {}).get_json()
+        self.assertEqual(len(report["findings"]), 5)
+        self.assertTrue(report["simulator"])
+        for finding in report["findings"]:
+            if finding["fixable"]:
+                reply = self.post("/api/restore", {"path": finding["path"]})
+                self.assertEqual(reply.status_code, 200, finding["path"])
+        after = self.post("/api/audit", {}).get_json()
+        self.assertEqual([f["path"] for f in after["findings"]], ["interface[Loopback999]"])
+        self.assertEqual(after["id"], 2)
+
+    def test_unapproved_interface_cannot_be_restored_by_l1(self):
+        reply = self.post("/api/restore", {"path": "interface[Loopback999]"})
+        self.assertEqual(reply.status_code, 400)
+
+    def test_wrong_password_gives_a_clear_message(self):
+        with mock.patch.dict(os.environ, {"DEVICE_PASS": "wrong"}):
+            reply = self.post("/api/audit", {})
+        self.assertEqual(reply.status_code, 502)
+        self.assertIn("rejected the login", reply.get_json()["error"])
+
+    def test_router_offline_gives_a_clear_message(self):
+        with mock.patch.dict(os.environ, {"DEVICE_PORT": "1"}):
+            reply = self.post("/api/audit", {})
+        self.assertIn("Could not open a NETCONF session", reply.get_json()["error"])
+
+    def test_other_websites_cannot_trigger_changes(self):
+        self.assertEqual(self.client.post("/api/restore", json={}).status_code, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()
