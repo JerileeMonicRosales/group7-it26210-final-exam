@@ -45,17 +45,26 @@ def fake_session(caps=CAPS, xml=REPLY):
 class SettingsTests(unittest.TestCase):
     def test_reads_device_variables(self):
         with clean_env(DEVICE_HOST="10.10.20.48", DEVICE_PORT="830", DEVICE_USER="developer", DEVICE_PASS="pw"):
-            self.assertEqual(NC.connection_settings(),
+            self.assertEqual(NC.router_settings(),
                              {"host": "10.10.20.48", "port": 830, "username": "developer", "password": "pw"})
 
     def test_falls_back_to_nc_variables(self):
         with clean_env(NC_HOST="192.168.56.101", NC_USER="cisco", NC_PASS="pw"):
-            s = NC.connection_settings()
+            s = NC.router_settings()
             self.assertEqual((s["host"], s["port"], s["username"]), ("192.168.56.101", 830, "cisco"))
+
+    def test_lab_defaults_without_password(self):
+        with clean_env():
+            self.assertEqual(NC.router_settings(),
+                             {"host": "192.168.56.101", "port": 830, "username": "cisco", "password": None})
+
+    def test_dashboard_address_format(self):
+        with clean_env(NC_HOST="127.0.0.1", NC_PORT="8300"):
+            self.assertEqual("{host}:{port}".format(**NC.router_settings()), "127.0.0.1:8300")
 
     def test_arguments_override_environment(self):
         with clean_env(DEVICE_HOST="10.10.20.48", DEVICE_PORT="830"):
-            s = NC.connection_settings(host="127.0.0.1", port="8300")
+            s = NC.router_settings(host="127.0.0.1", port="8300")
             self.assertEqual((s["host"], s["port"]), ("127.0.0.1", 8300))
 
 
@@ -64,7 +73,7 @@ class ConnectTests(unittest.TestCase):
         with clean_env(DEVICE_HOST="10.10.20.48"):
             with self.assertRaises(NC.NetconfClientError) as ctx:
                 NC.connect()
-        self.assertIn("username, password", str(ctx.exception))
+        self.assertIn("Missing NETCONF settings: password", str(ctx.exception))
 
     def test_connects_with_lab_options(self):
         with clean_env(), patch("netconf_client.manager.connect") as connect:
@@ -102,6 +111,14 @@ class CapabilityTests(unittest.TestCase):
 
     def test_capabilities_are_sorted(self):
         self.assertEqual(NC.capabilities(fake_session(caps=list(reversed(CAPS)))), sorted(CAPS))
+
+
+class SimulatorTests(unittest.TestCase):
+    def test_simulator_is_detected(self):
+        self.assertTrue(NC.is_simulator(fake_session(caps=CAPS + ["urn:g7:simulator"])))
+
+    def test_real_router_is_not_simulator(self):
+        self.assertFalse(NC.is_simulator(fake_session()))
 
 
 class RunningConfigTests(unittest.TestCase):

@@ -21,7 +21,9 @@ Add screenshots and your team's Scrum roles here before submitting.
 ## NETCONF client (`netconf_client.py`)
 Opens a NETCONF session over SSH (port 830), checks that the device advertises the YANG models the auditor needs (`ietf-interfaces`, `Cisco-IOS-XE-native`), and pulls the running-config with a `<get-config>` subtree filter. Read-only: it never sends `<edit-config>`.
 
-Connection settings come from `.env` (`DEVICE_HOST`, `DEVICE_PORT`, `DEVICE_USER`, `DEVICE_PASS`; the `NC_*` names also work). If no password is set, the client asks for it.
+Connection settings come from `.env` (`DEVICE_HOST`, `DEVICE_PORT`, `DEVICE_USER`, `DEVICE_PASS`; the `NC_*` names also work). Without them it uses the DEVASC lab router (`192.168.56.101:830`, user `cisco`). The password is never stored in code: set it in `.env` or the client asks for it.
+
+Functions used by the dashboard and `compliance.py`: `router_settings()`, `connect()`, `get_running_config(session)`, `is_simulator(session)`.
 ```
 python netconf_client.py                   # pull and print the running-config
 python netconf_client.py --capabilities    # also list every capability the device advertises

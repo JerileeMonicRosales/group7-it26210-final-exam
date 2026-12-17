@@ -12,8 +12,11 @@ from ncclient import manager
 from ncclient.operations.errors import OperationError, TimeoutExpiredError
 from ncclient.transport.errors import AuthenticationError, TransportError
 
+DEFAULT_HOST = "192.168.56.101"
 DEFAULT_PORT = 830
+DEFAULT_USER = "cisco"
 DEFAULT_TIMEOUT = 30
+SIMULATOR_CAPABILITY = "urn:g7:simulator"
 REQUIRED_MODELS = {
     "ietf-interfaces": "urn:ietf:params:xml:ns:yang:ietf-interfaces",
     "Cisco-IOS-XE-native": "http://cisco.com/ns/yang/Cisco-IOS-XE-native",
@@ -36,17 +39,17 @@ def _env(*names):
     return None
 
 
-def connection_settings(host=None, port=None, user=None, password=None):
+def router_settings(host=None, port=None, user=None, password=None):
     return {
-        "host": host or _env("DEVICE_HOST", "NC_HOST"),
+        "host": host or _env("DEVICE_HOST", "NC_HOST") or DEFAULT_HOST,
         "port": int(port or _env("DEVICE_PORT", "NC_PORT") or DEFAULT_PORT),
-        "username": user or _env("DEVICE_USER", "NC_USER"),
+        "username": user or _env("DEVICE_USER", "NC_USER") or DEFAULT_USER,
         "password": password or _env("DEVICE_PASS", "NC_PASS"),
     }
 
 
 def connect(host=None, port=None, user=None, password=None, timeout=DEFAULT_TIMEOUT):
-    settings = connection_settings(host, port, user, password)
+    settings = router_settings(host, port, user, password)
     missing = [key for key in ("host", "username", "password") if not settings[key]]
     if missing:
         raise NetconfClientError(
@@ -74,6 +77,10 @@ def connect(host=None, port=None, user=None, password=None, timeout=DEFAULT_TIME
         ) from None
 
 
+def is_simulator(session):
+    return any(SIMULATOR_CAPABILITY in cap for cap in session.server_capabilities)
+
+
 def capabilities(session):
     return sorted(session.server_capabilities)
 
@@ -99,7 +106,7 @@ def save_snapshot(xml_text, host, folder="reports"):
 
 def fetch_running_config(host=None, port=None, user=None, password=None,
                          check_models=True, save=False, folder="reports"):
-    device = connection_settings(host, port, user, password)["host"]
+    device = router_settings(host, port, user, password)["host"]
     with connect(host, port, user, password) as session:
         caps = capabilities(session)
         missing = missing_models(caps)
@@ -129,7 +136,7 @@ def main(argv=None):
     parser.add_argument("--capabilities", action="store_true", help="list every capability the device advertises")
     args = parser.parse_args(argv)
 
-    password = connection_settings()["password"] or getpass.getpass("Device password: ")
+    password = router_settings()["password"] or getpass.getpass("Device password: ")
     try:
         result = fetch_running_config(args.host, args.port, args.user, password, save=args.save)
     except NetconfClientError as e:
