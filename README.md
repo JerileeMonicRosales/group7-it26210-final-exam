@@ -81,3 +81,5 @@ python3 -m pytest -v
 - Passwords are hidden before the running-config is displayed or saved.
 - The dashboard listens on 127.0.0.1 only and has no login, so it is for lab use.
 - SSH host keys are not verified, because lab routers are rebuilt often.
+
+- Live demonstration
